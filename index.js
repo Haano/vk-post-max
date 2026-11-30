@@ -56,7 +56,8 @@ function fixVKLinks(text) {
 
 // Получение ссылки на пост в VK
 function getVKPostLink(post) {
-  return `https://vk.com/wall${post.owner_id}_${post.id}`;
+  const ownerId = post.owner_id ?? `-${process.env.VK_GROUP_ID}`;
+  return `https://vk.com/wall${ownerId}_${post.id}`;
 }
 
 // Проверка наличия видео в посте
