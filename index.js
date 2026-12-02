@@ -11,6 +11,8 @@ const vk = new VK({
 
 const bot = new Bot(process.env.MAX_BOT_TOKEN);
 const MAX_CHAT_ID = process.env.MAX_CHAT_ID;
+const VK_GROUP_ID = process.env.VK_GROUP_ID;
+const SUPER_ADMIN_ID_MAX = process.env.SUPER_ADMIN_ID_MAX;
 
 let lastPost = null;
 let lastPostError = null;
@@ -21,11 +23,17 @@ const MAX_RECONNECT_ATTEMPTS = 5;
 // ========== КЛАВИАТУРЫ ==========
 const adminKeyboard = Keyboard.inlineKeyboard([
   [Keyboard.button.callback("🔄 Попробовать еще раз", "retry_last_post")],
+  [Keyboard.button.callback("📥 Последние посты из VK", "pick_last_posts")],
   [Keyboard.button.callback("📊 Статус бота", "bot_status")],
 ]);
 
-// ========== ФУНКЦИИ С RETRY ==========
+const cancelKeyboard = Keyboard.inlineKeyboard([
+  [Keyboard.button.callback("❌ Отмена", "cancel_pick")],
+]);
 
+const mainMenuKeyboard = adminKeyboard; // синоним для читаемости
+
+// ========== ФУНКЦИИ С RETRY ==========
 async function withRetry(fn, maxRetries = 3, delay = 1000) {
   let lastError;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -47,31 +55,84 @@ async function withRetry(fn, maxRetries = 3, delay = 1000) {
 }
 
 // ========== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ==========
-
-// Преобразование ссылок VK
 function fixVKLinks(text) {
   if (!text) return "";
   return text.replace(/\[#alias\|([^|\]]+)\|([^|\]]+)\]/g, "$2");
 }
 
-// Получение ссылки на пост в VK
 function getVKPostLink(post) {
-  const ownerId = post.owner_id ?? `-${process.env.VK_GROUP_ID}`;
+  const ownerId = post.owner_id ?? `-${VK_GROUP_ID}`;
   return `https://vk.com/wall${ownerId}_${post.id}`;
 }
 
-// Проверка наличия видео в посте
 function hasVideo(post) {
   if (!post.attachments) return false;
   return post.attachments.some((attach) => attach.type === "video");
 }
 
-// Получение лучшего фото
 function getBestPhoto(photo) {
   if (!photo?.sizes) return null;
   return photo.sizes.reduce((a, b) =>
     b.width * b.height > a.width * a.height ? b : a,
   ).url;
+}
+
+function escapeMarkdown(text) {
+  // минимальное экранирование для markdown, чтобы превью не ломало разметку
+  if (!text) return "";
+  return String(text).replace(/[*_`\[\]]/g, "\\$&");
+}
+
+function previewText(text, max = 60) {
+  const clean = (text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "(без текста)";
+  return clean.length > max ? clean.slice(0, max - 1) + "…" : clean;
+}
+
+function extractImagesFromPost(post) {
+  const images = [];
+  if (post.attachments) {
+    for (const attach of post.attachments) {
+      if (attach.type === "photo" && attach.payload) {
+        const url = getBestPhoto(attach.payload);
+        if (url) images.push(url);
+      }
+    }
+  }
+  return images;
+}
+
+// ========== ПОЛУЧЕНИЕ ПОСТОВ ИЗ VK ==========
+async function fetchLastPosts(count = 3) {
+  // wall.get для группы: owner_id = -VK_GROUP_ID, filter = owner (без репостов)
+  const response = await withRetry(
+    async () => {
+      return await vk.api.wall.get({
+        owner_id: `-${VK_GROUP_ID}`,
+        count,
+        filter: "owner",
+      });
+    },
+    3,
+    1000,
+  );
+  // response.items — массив постов
+  return (response.items || []).slice(0, count);
+}
+
+async function fetchPostById(ownerId, postId) {
+  const response = await withRetry(
+    async () => {
+      return await vk.api.wall.getById({
+        posts: `${ownerId}_${postId}`,
+      });
+    },
+    3,
+    1000,
+  );
+  // vk-io может вернуть массив или {items}
+  const items = Array.isArray(response) ? response : response.items || [];
+  return items[0] || null;
 }
 
 // ========== ОТПРАВКА В MAX ==========
@@ -81,13 +142,10 @@ async function sendToMax(text, images = [], post = null) {
     const attachments = [];
     let failedImages = 0;
 
-    // Загружаем картинки — каждая отдельно, ошибки не прерывают процесс
     for (const url of images.slice(0, 10)) {
       try {
         const img = await withRetry(
-          async () => {
-            return await bot.api.uploadImage({ url });
-          },
+          async () => await bot.api.uploadImage({ url }),
           2,
           1000,
         );
@@ -99,7 +157,6 @@ async function sendToMax(text, images = [], post = null) {
       }
     }
 
-    // Если есть видео или не все картинки загрузились — добавляем ссылку на пост
     const hasVideoContent = post && hasVideo(post);
     const someImagesFailed = failedImages > 0;
 
@@ -114,7 +171,6 @@ async function sendToMax(text, images = [], post = null) {
       );
     }
 
-    // Если вообще нет контента — отправляем только ссылку
     if (!fixedText.trim() && attachments.length === 0) {
       if (post) {
         await withRetry(
@@ -135,7 +191,6 @@ async function sendToMax(text, images = [], post = null) {
       return false;
     }
 
-    // Отправляем сообщение
     await withRetry(
       async () => {
         await bot.api.sendMessageToChat(
@@ -168,16 +223,15 @@ async function sendToMax(text, images = [], post = null) {
 }
 
 // ========== УВЕДОМЛЕНИЕ АДМИНА ==========
-async function notifyAdmin(message, showRetryButton = false) {
+async function notifyAdmin(message, showRetryButton = false, keyboard = null) {
   try {
-    const options = showRetryButton ? { attachments: [adminKeyboard] } : {};
+    const options = {};
+    if (keyboard) options.attachments = [keyboard];
+    else if (showRetryButton) options.attachments = [adminKeyboard];
+
     await withRetry(
       async () => {
-        await bot.api.sendMessageToUser(
-          process.env.SUPER_ADMIN_ID_MAX,
-          message,
-          options,
-        );
+        await bot.api.sendMessageToUser(SUPER_ADMIN_ID_MAX, message, options);
       },
       2,
       1000,
@@ -187,30 +241,19 @@ async function notifyAdmin(message, showRetryButton = false) {
   }
 }
 
-// ========== РЕПОСТ ==========
+// ========== РЕПОСТ ИЗ ПАМЯТИ ==========
 async function repostLastPost() {
   if (!lastPost) {
-    await notifyAdmin("❌ Нет сохраненного поста для репоста");
+    await notifyAdmin("❌ Нет сохраненного поста для репоста", true);
     return false;
   }
 
-  console.log("\n🔄 Попытка повторной публикации...");
+  console.log("\n🔄 Попытка повторной публикации (lastPost)...");
   await notifyAdmin("🔄 Начинаю повторную публикацию...");
 
   const post = lastPost;
   const text = post.text || "";
-  const images = [];
-
-  if (post.attachments) {
-    for (const attach of post.attachments) {
-      if (attach.type === "photo" && attach.payload) {
-        const url = getBestPhoto(attach.payload);
-        if (url) {
-          images.push(url);
-        }
-      }
-    }
-  }
+  const images = extractImagesFromPost(post);
 
   const success = await sendToMax(text, images, post);
 
@@ -220,15 +263,83 @@ async function repostLastPost() {
   } else {
     console.log("❌ Повторная публикация не удалась");
   }
-
   return success;
+}
+
+// ========== ПУБЛИКАЦИЯ КОНКРЕТНОГО ПОСТА ИЗ VK ==========
+async function publishPostById(ownerId, postId) {
+  console.log(`\n📥 Загрузка поста ${ownerId}_${postId} из VK...`);
+  let post;
+  try {
+    post = await fetchPostById(ownerId, postId);
+  } catch (e) {
+    await notifyAdmin(`❌ Не удалось получить пост из VK: ${e.message}`, true);
+    return false;
+  }
+
+  if (!post) {
+    await notifyAdmin(`❌ Пост ${ownerId}_${postId} не найден в VK`, true);
+    return false;
+  }
+
+  const text = post.text || "";
+  const images = extractImagesFromPost(post);
+  const success = await sendToMax(text, images, post);
+
+  if (success) {
+    lastPost = post; // обновим кэш — вдруг пригодится для retry
+    lastPostError = null;
+    console.log("✅ Пост опубликован по выбору админа!");
+    await notifyAdmin("✅ Пост опубликован!", false);
+  }
+  return success;
+}
+
+// ========== ЭКРАН ВЫБОРА ПОСТОВ ==========
+async function showPostPicker(ctx) {
+  let posts;
+  try {
+    posts = await fetchLastPosts(3);
+  } catch (e) {
+    console.error("❌ Не удалось получить посты из VK:", e.message);
+    await ctx.reply(`❌ Не удалось получить посты из VK:\n${e.message}`, {
+      attachments: [mainMenuKeyboard],
+    });
+    return;
+  }
+
+  if (!posts.length) {
+    await ctx.reply("В группе пока нет постов.", {
+      attachments: [mainMenuKeyboard],
+    });
+    return;
+  }
+
+  const buttons = posts.map((p, idx) => {
+    const date = p.date ? new Date(p.date * 1000).toLocaleString() : "—";
+    const label = `📄 #${idx + 1} · ${date} · ${escapeMarkdown(
+      previewText(p.text, 40),
+    )}`;
+    // callback ограничен по длине — используем только ownerId_postId
+    return [
+      Keyboard.button.callback(
+        label.slice(0, 60),
+        `pick_post:${p.owner_id}_${p.id}`,
+      ),
+    ];
+  });
+
+  buttons.push([Keyboard.button.callback("❌ Отмена", "cancel_pick")]);
+
+  const kb = Keyboard.inlineKeyboard(buttons);
+  const header = "📥 Выберите пост для публикации в MAX (последние 3):";
+  await ctx.reply(header, { attachments: [kb] });
 }
 
 // ========== ОБРАБОТЧИК НОВЫХ ПОСТОВ VK ==========
 vk.updates.on("wall_post_new", async (ctx) => {
   try {
     const post = ctx.wall;
-
     lastPost = post;
     lastPostError = null;
 
@@ -238,30 +349,12 @@ vk.updates.on("wall_post_new", async (ctx) => {
     );
 
     const text = post.text || "";
-    const images = [];
-    let hasVideoContent = false;
-
-    if (post.attachments) {
-      for (const attach of post.attachments) {
-        if (attach.type === "photo" && attach.payload) {
-          const url = getBestPhoto(attach.payload);
-          if (url) {
-            images.push(url);
-            console.log(`🖼 Найдено фото`);
-          }
-        }
-        if (attach.type === "video") {
-          hasVideoContent = true;
-          console.log(`🎬 Найдено видео`);
-        }
-      }
-    }
+    const images = extractImagesFromPost(post);
+    const hasVideoContent = hasVideo(post);
 
     if (text.trim() || images.length > 0 || hasVideoContent) {
       const success = await sendToMax(text, images, post);
-      if (!success) {
-        lastPostError = "Ошибка при отправке поста";
-      }
+      if (!success) lastPostError = "Ошибка при отправке поста";
     } else {
       console.log(`⏭ Пропущен пустой пост`);
     }
@@ -279,58 +372,128 @@ bot.on("message_created", async (ctx) => {
 
     console.log(`📩 Получено сообщение от ${userId}: "${messageText}"`);
 
-    if (String(userId) !== String(process.env.SUPER_ADMIN_ID_MAX)) {
-      return;
-    }
+    if (String(userId) !== String(SUPER_ADMIN_ID_MAX)) return;
 
     if (messageText === "/repost" || messageText === "🔄 Попробовать еще раз") {
       await repostLastPost();
       return;
     }
 
+    if (messageText === "/pick" || messageText === "📥 Последние посты из VK") {
+      await showPostPicker(ctx);
+      return;
+    }
+
     if (messageText === "/status" || messageText === "📊 Статус бота") {
-      console.log("🔍 Вошли в блок /status");
       const status = lastPost
         ? `✅ Есть сохраненный пост от ${new Date(lastPost.date * 1000).toLocaleString()}`
         : "❌ Нет сохраненных постов";
 
       await bot.api.sendMessageToUser(
-        process.env.SUPER_ADMIN_ID_MAX,
+        SUPER_ADMIN_ID_MAX,
         `📊 Статус бота:\n${status}\nОшибок: ${lastPostError || "нет"}\nЗдоровье: ${isBotHealthy ? "✅" : "❌"}`,
-        { attachments: [adminKeyboard] },
+        { attachments: [mainMenuKeyboard] },
       );
       return;
     }
 
     await bot.api.sendMessageToUser(
-      process.env.SUPER_ADMIN_ID_MAX,
-      "Доступные команды:\n/repost - повторить последний пост\n/status - статус бота",
-      { attachments: [adminKeyboard] },
+      SUPER_ADMIN_ID_MAX,
+      "Доступные команды:\n" +
+        "/repost — повторить последний сохраненный пост\n" +
+        "/pick — выбрать из последних 3 постов VK\n" +
+        "/status — статус бота",
+      { attachments: [mainMenuKeyboard] },
     );
   } catch (error) {
     console.error("❌ Ошибка в обработчике сообщений:", error.message);
   }
 });
 
-// ========== ОБРАБОТЧИК CALLBACK КНОПОК ==========
+// ========== ОБРАБОТЧИК CALLBACK ==========
 bot.action("retry_last_post", async (ctx) => {
   try {
     const userId = ctx.callback.user.user_id;
-    if (String(userId) !== String(process.env.SUPER_ADMIN_ID_MAX)) {
+    if (String(userId) !== String(SUPER_ADMIN_ID_MAX)) {
       await ctx.reply("❌ Нет доступа");
       return;
     }
-    await ctx.reply("🔄 Пробую переопубликовать...");
+    await ctx.reply("🔄 Пробую переопубликовать последний сохраненный...");
     await repostLastPost();
   } catch (error) {
     console.error("❌ Ошибка в callback retry:", error.message);
   }
 });
 
+bot.action("pick_last_posts", async (ctx) => {
+  try {
+    const userId = ctx.callback.user.user_id;
+    if (String(userId) !== String(SUPER_ADMIN_ID_MAX)) {
+      await ctx.reply("❌ Нет доступа");
+      return;
+    }
+    await showPostPicker(ctx);
+  } catch (error) {
+    console.error("❌ Ошибка в callback pick_last_posts:", error.message);
+  }
+});
+
+bot.action("cancel_pick", async (ctx) => {
+  try {
+    const userId = ctx.callback.user.user_id;
+    if (String(userId) !== String(SUPER_ADMIN_ID_MAX)) {
+      await ctx.reply("❌ Нет доступа");
+      return;
+    }
+    await ctx.reply("Отменено. Возврат в меню.", {
+      attachments: [mainMenuKeyboard],
+    });
+  } catch (error) {
+    console.error("❌ Ошибка в callback cancel_pick:", error.message);
+  }
+});
+
+// ========== ДИНАМИЧЕСКИЙ CALLBACK ДЛЯ КОНКРЕТНОГО ПОСТА ==========
+// vk-io/max-bot-api: используем middleware-паттерн или подписку на все action.
+// Надёжный способ — зарегистрировать обработчик на префикс через регулярку/функцию.
+// @maxhub/max-bot-api поддерживает bot.action(string | RegExp).
+bot.action(/^pick_post:(-?\d+)_(\d+)$/, async (ctx) => {
+  try {
+    const userId = ctx.callback.user.user_id;
+    if (String(userId) !== String(SUPER_ADMIN_ID_MAX)) {
+      await ctx.reply("❌ Нет доступа");
+      return;
+    }
+    const match =
+      ctx.callback.payload?.match(/^pick_post:(-?\d+)_(\d+)$/) || ctx.match;
+    // Разные версии библиотеки по-разному отдают payload/матч.
+    // Попробуем достать из ctx.callback.payload (строка) напрямую.
+    let ownerId, postId;
+    if (match && match.length >= 3) {
+      ownerId = match[1];
+      postId = match[2];
+    } else if (typeof ctx.callback.payload === "string") {
+      const m = ctx.callback.payload.match(/^pick_post:(-?\d+)_(\d+)$/);
+      if (m) {
+        ownerId = m[1];
+        postId = m[2];
+      }
+    }
+    if (!ownerId || !postId) {
+      await ctx.reply("❌ Не удалось разобрать выбор поста.");
+      return;
+    }
+    await ctx.reply(`📥 Публикую пост ${ownerId}_${postId}...`);
+    await publishPostById(ownerId, postId);
+  } catch (error) {
+    console.error("❌ Ошибка в callback pick_post:", error.message);
+  }
+});
+
 bot.action("bot_status", async (ctx) => {
   try {
     const userId = ctx.callback.user.user_id;
-    if (String(userId) !== String(process.env.SUPER_ADMIN_ID_MAX)) {
+    if (String(userId) !== String(SUPER_ADMIN_ID_MAX)) {
       await ctx.reply("❌ Нет доступа");
       return;
     }
@@ -341,7 +504,7 @@ bot.action("bot_status", async (ctx) => {
 
     await ctx.reply(
       `📊 Статус бота:\n${status}\nОшибок: ${lastPostError || "нет"}\nЗдоровье: ${isBotHealthy ? "✅" : "❌"}`,
-      { attachments: [adminKeyboard] },
+      { attachments: [mainMenuKeyboard] },
     );
   } catch (error) {
     console.error("❌ Ошибка в callback status:", error.message);
@@ -367,9 +530,12 @@ async function startBotWithRecovery() {
     console.log("⏳ Ожидание новых постов...\n");
 
     await bot.api.sendMessageToUser(
-      process.env.SUPER_ADMIN_ID_MAX,
-      "🤖 Бот запущен!\n\nДоступные команды:\n/repost - повторить последний пост\n/status - статус бота",
-      { attachments: [adminKeyboard] },
+      SUPER_ADMIN_ID_MAX,
+      "🤖 Бот запущен!\n\nДоступные команды:\n" +
+        "/repost — повторить последний сохраненный\n" +
+        "/pick — выбрать из последних 3 постов VK\n" +
+        "/status — статус бота",
+      { attachments: [mainMenuKeyboard] },
     );
     console.log("✅ Админ оповещен\n");
   } catch (error) {
