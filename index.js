@@ -158,58 +158,89 @@ async function sendToMax(text, images = [], post = null) {
     const attachments = [];
     let failedImages = 0;
 
-    // Скачиваем картинки в буфер, чтобы обойти баг SDK с URL-загрузкой
+    // Загружаем картинки через временный файл — обход бага SDK с FormData
     for (const url of images.slice(0, 10)) {
+      let tmpPath = null;
       try {
         const img = await withRetry(
           async () => {
+            // 1. Скачиваем картинку в буфер
             const response = await fetch(url);
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            if (!response.ok) {
+              throw new Error(`HTTP ${response.status} при скачивании ${url}`);
+            }
             const buffer = Buffer.from(await response.arrayBuffer());
-            return await bot.api.uploadImage({ source: buffer });
+
+            // 2. Сохраняем во временный файл
+            tmpPath = path.join(
+              os.tmpdir(),
+              `max_upload_${Date.now()}_${Math.random().toString(36).slice(2)}.jpg`,
+            );
+            await fs.promises.writeFile(tmpPath, buffer);
+
+            // 3. Загружаем из файла (стабильная ветка SDK)
+            return await bot.api.uploadImage({ source: tmpPath });
           },
           2,
           1000,
         );
-        attachments.push(img.toJson());
+
+        const json = img.toJson();
+        console.log(`📦 toJson():`, JSON.stringify(json));
+        attachments.push(json);
         console.log(`✅ Фото загружено`);
       } catch (e) {
         failedImages++;
         console.log(`⚠️ Не удалось загрузить фото: ${e.message}`);
+      } finally {
+        // 4. Удаляем временный файл
+        if (tmpPath) {
+          try {
+            await fs.promises.unlink(tmpPath);
+          } catch (e) {}
+        }
       }
     }
 
     const hasVideoContent = post && hasVideo(post);
     const someImagesFailed = failedImages > 0;
 
+    // Если есть видео или не все картинки загрузились — добавляем ссылку на пост
     if (post && (hasVideoContent || someImagesFailed)) {
       const postLink = getVKPostLink(post);
       const note = hasVideoContent
         ? `\n\n🎬 В посте есть видео. Смотреть в VK: ${postLink}`
         : `\n\n📎 Часть вложений недоступна. Оригинал: ${postLink}`;
       fixedText += note;
+      console.log(
+        `🔗 Добавлена ссылка на пост в VK (видео: ${hasVideoContent}, ошибок фото: ${failedImages})`,
+      );
     }
 
+    // Если вообще нет контента — отправляем только ссылку
     if (!fixedText.trim() && attachments.length === 0) {
       if (post) {
         await withRetry(
-          async () =>
+          async () => {
             await bot.api.sendMessageToChat(
               MAX_CHAT_ID,
               `📎 Новый пост в VK: ${getVKPostLink(post)}`,
               { format: "markdown" },
-            ),
+            );
+          },
           3,
           2000,
         );
+        console.log(`✅ Отправлена ссылка на пост`);
         await notifyAdmin(`✅ Отправлена ссылка на пост (без медиа)`);
         return true;
       }
       return false;
     }
 
+    // Отправляем сообщение
     await withRetry(
-      async () =>
+      async () => {
         await bot.api.sendMessageToChat(
           MAX_CHAT_ID,
           fixedText ||
@@ -218,11 +249,15 @@ async function sendToMax(text, images = [], post = null) {
             attachments: attachments.length > 0 ? attachments : undefined,
             format: "markdown",
           },
-        ),
+        );
+      },
       3,
       2000,
     );
 
+    console.log(
+      `✅ Пост отправлен в MAX (фото: ${attachments.length}, ошибок: ${failedImages})`,
+    );
     await notifyAdmin(
       `✅ Пост успешно отправлен в MAX (фото: ${attachments.length})`,
     );
