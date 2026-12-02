@@ -1,4 +1,7 @@
 const { VK } = require("vk-io");
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
 const { Bot, Keyboard } = require("@maxhub/max-bot-api");
 require("dotenv").config();
 
