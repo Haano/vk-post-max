@@ -5,17 +5,24 @@ require("dotenv").config();
 if (typeof global.fetch === "undefined") global.fetch = require("node-fetch");
 
 const VK_GROUP_ID = process.env.VK_GROUP_ID;
-const SUPER_ADMIN_ID_MAX = process.env.SUPER_ADMIN_ID_MAX;
 const MAX_CHAT_ID = process.env.MAX_CHAT_ID;
 
+// ========== АДМИНЫ ==========
+const ADMIN_IDS = (process.env.ADMIN_IDS || "")
+  .split(",")
+  .map((id) => id.trim())
+  .filter(Boolean);
+
+function isAdmin(userId) {
+  return ADMIN_IDS.includes(String(userId));
+}
+
 // ========== VK: ДВА ЭКЗЕМПЛЯРА ==========
-// vk — токен сообщества: LongPoll (события) + отправка сообщений
 const vk = new VK({
   token: process.env.VK_GROUP_TOKEN,
   pollingGroupId: VK_GROUP_ID,
 });
 
-// vkReader — сервисный ключ: только чтение стены (wall.get / wall.getById)
 const vkReader = new VK({
   token: process.env.VK_SERVICE_TOKEN,
 });
@@ -29,11 +36,10 @@ let isBotHealthy = true;
 let reconnectAttempts = 0;
 const MAX_RECONNECT_ATTEMPTS = 5;
 
-// Для fallback-поллера: id последнего обработанного поста
 let lastHandledPostKey = null;
 let fallbackTimer = null;
-const FALLBACK_INTERVAL_MS = 2 * 60 * 1000; // 2 минуты
-const FALLBACK_COUNT = 5; // проверяем последние 5
+const FALLBACK_INTERVAL_MS = 2 * 60 * 1000;
+const FALLBACK_COUNT = 5;
 
 // ========== КЛАВИАТУРЫ ==========
 const adminKeyboard = Keyboard.inlineKeyboard([
@@ -129,7 +135,6 @@ async function fetchLastPosts(count = 3) {
     1000,
   );
   const items = (response.items || []).slice(0, count);
-  // исключаем закреплённые из выбора (по желанию можно убрать)
   return items.filter((p) => !p.is_pinned);
 }
 
@@ -153,10 +158,16 @@ async function sendToMax(text, images = [], post = null) {
     const attachments = [];
     let failedImages = 0;
 
+    // Скачиваем картинки в буфер, чтобы обойти баг SDK с URL-загрузкой
     for (const url of images.slice(0, 10)) {
       try {
         const img = await withRetry(
-          async () => await bot.api.uploadImage({ url }),
+          async () => {
+            const response = await fetch(url);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const buffer = Buffer.from(await response.arrayBuffer());
+            return await bot.api.uploadImage({ source: buffer });
+          },
           2,
           1000,
         );
@@ -223,25 +234,44 @@ async function sendToMax(text, images = [], post = null) {
   }
 }
 
-// ========== УВЕДОМЛЕНИЕ АДМИНА ==========
+// ========== УВЕДОМЛЕНИЕ АДМИНА (ВСЕМ) ==========
 async function notifyAdmin(message, showRetryButton = false, keyboard = null) {
-  try {
-    const options = {};
-    if (keyboard) options.attachments = [keyboard];
-    else if (showRetryButton) options.attachments = [adminKeyboard];
+  const options = {};
+  if (keyboard) options.attachments = [keyboard];
+  else if (showRetryButton) options.attachments = [adminKeyboard];
 
-    await withRetry(
-      async () =>
-        await bot.api.sendMessageToUser(SUPER_ADMIN_ID_MAX, message, options),
-      2,
-      1000,
-    );
-  } catch (e) {
-    console.error("❌ Не удалось отправить уведомление админу:", e.message);
+  for (const adminId of ADMIN_IDS) {
+    try {
+      await withRetry(
+        async () => await bot.api.sendMessageToUser(adminId, message, options),
+        2,
+        1000,
+      );
+    } catch (e) {
+      console.error(`❌ Не удалось уведомить ${adminId}:`, e.message);
+    }
   }
 }
 
-// ========== ПУБЛИКАЦИЯ ПОСТА (общая для всех путей) ==========
+// ========== ОТВЕТ ВСЕМ АДМИНАМ С КНОПКАМИ ==========
+async function replyToAllAdmins(message, keyboard = mainMenuKeyboard) {
+  for (const adminId of ADMIN_IDS) {
+    try {
+      await withRetry(
+        async () =>
+          await bot.api.sendMessageToUser(adminId, message, {
+            attachments: keyboard ? [keyboard] : undefined,
+          }),
+        2,
+        1000,
+      );
+    } catch (e) {
+      console.error(`❌ Не удалось ответить ${adminId}:`, e.message);
+    }
+  }
+}
+
+// ========== ПУБЛИКАЦИЯ ПОСТА ==========
 async function publishPost(post, source = "auto") {
   if (!post) return false;
   const text = post.text || "";
@@ -323,21 +353,19 @@ async function showPostPicker(ctx) {
   });
 }
 
-// ========== FALLBACK-ПОЛЛЕР (страховка от потери событий) ==========
+// ========== FALLBACK-ПОЛЛЕР ==========
 async function fallbackCheck() {
   try {
     const posts = await fetchLastPosts(FALLBACK_COUNT);
     if (!posts.length) return;
 
-    // Ищем самый свежий пост, который ещё не обработан
     for (const p of posts) {
       const key = postKey(p);
-      if (key === lastHandledPostKey) break; // дошли до уже обработанного
-      // Нашли новый пост (сверху списка)
+      if (key === lastHandledPostKey) break;
       console.log(`🛟 Fallback обнаружил пост ${key}, публикую...`);
       await notifyAdmin(`🛟 Fallback: обнаружен пропущенный пост ${key}`);
       await publishPost(p, "fallback");
-      break; // публикуем только самый свежий за цикл
+      break;
     }
   } catch (e) {
     console.error("❌ Ошибка в fallback-поллере:", e.message);
@@ -352,7 +380,7 @@ function startFallbackPoller() {
   );
 }
 
-// ========== ОБРАБОТЧИК НОВЫХ ПОСТОВ VK (LongPoll) ==========
+// ========== ОБРАБОТЧИК НОВЫХ ПОСТОВ VK ==========
 vk.updates.on("wall_post_new", async (ctx) => {
   try {
     const post = ctx.wall;
@@ -364,7 +392,6 @@ vk.updates.on("wall_post_new", async (ctx) => {
 
     if (!hasContent) {
       console.log(`⏭ Пропущен пустой пост`);
-      // помечаем как обработанный, чтобы fallback не пытался снова
       lastHandledPostKey = postKey(post);
       return;
     }
@@ -375,12 +402,13 @@ vk.updates.on("wall_post_new", async (ctx) => {
   }
 });
 
-// ========== ОБРАБОТЧИК СООБЩЕНИЙ ==========
+// ========== ОБРАБОТЧИК СООБЩЕНИЙ (ОТВЕЧАЕТ КНОПКАМИ НА ЛЮБОЕ) ==========
 bot.on("message_created", async (ctx) => {
   try {
     const messageText = ctx.message?.body?.text || "";
     const userId = ctx.message.sender.user_id;
-    if (String(userId) !== String(SUPER_ADMIN_ID_MAX)) return;
+
+    if (!isAdmin(userId)) return;
 
     if (messageText === "/repost" || messageText === "🔄 Попробовать еще раз") {
       await repostLastPost();
@@ -395,16 +423,20 @@ bot.on("message_created", async (ctx) => {
         ? `✅ lastPost: ${postKey(lastPost)} от ${new Date(lastPost.date * 1000).toLocaleString()}`
         : "❌ Нет сохраненных постов";
       await bot.api.sendMessageToUser(
-        SUPER_ADMIN_ID_MAX,
+        userId,
         `📊 Статус:\n${status}\nПоследний обработанный: ${lastHandledPostKey || "—"}\nОшибок: ${lastPostError || "нет"}\nЗдоровье: ${isBotHealthy ? "✅" : "❌"}`,
         { attachments: [mainMenuKeyboard] },
       );
       return;
     }
 
+    // На любое другое сообщение админа — ответ с кнопками
     await bot.api.sendMessageToUser(
-      SUPER_ADMIN_ID_MAX,
-      "Команды:\n/repost — повторить lastPost\n/pick — выбрать из последних 3 постов VK\n/status — статус",
+      userId,
+      "Выберите действие кнопкой ниже:\n" +
+        "• 🔄 Попробовать еще раз — переопубликовать lastPost\n" +
+        "• 📥 Последние посты из VK — выбрать из 3 последних\n" +
+        "• 📊 Статус бота — состояние",
       { attachments: [mainMenuKeyboard] },
     );
   } catch (error) {
@@ -415,9 +447,8 @@ bot.on("message_created", async (ctx) => {
 // ========== CALLBACK-И ==========
 bot.action("retry_last_post", async (ctx) => {
   try {
-    if (String(ctx.callback.user.user_id) !== String(SUPER_ADMIN_ID_MAX)) {
-      return await ctx.reply("❌ Нет доступа");
-    }
+    const userId = ctx.callback.user.user_id;
+    if (!isAdmin(userId)) return await ctx.reply("❌ Нет доступа");
     await ctx.reply("🔄 Пробую переопубликовать lastPost...");
     await repostLastPost();
   } catch (e) {
@@ -427,9 +458,8 @@ bot.action("retry_last_post", async (ctx) => {
 
 bot.action("pick_last_posts", async (ctx) => {
   try {
-    if (String(ctx.callback.user.user_id) !== String(SUPER_ADMIN_ID_MAX)) {
-      return await ctx.reply("❌ Нет доступа");
-    }
+    const userId = ctx.callback.user.user_id;
+    if (!isAdmin(userId)) return await ctx.reply("❌ Нет доступа");
     await showPostPicker(ctx);
   } catch (e) {
     console.error("❌ callback pick_last_posts:", e.message);
@@ -438,22 +468,19 @@ bot.action("pick_last_posts", async (ctx) => {
 
 bot.action("cancel_pick", async (ctx) => {
   try {
-    if (String(ctx.callback.user.user_id) !== String(SUPER_ADMIN_ID_MAX)) {
-      return await ctx.reply("❌ Нет доступа");
-    }
+    const userId = ctx.callback.user.user_id;
+    if (!isAdmin(userId)) return await ctx.reply("❌ Нет доступа");
     await ctx.reply("Отменено.", { attachments: [mainMenuKeyboard] });
   } catch (e) {
     console.error("❌ callback cancel_pick:", e.message);
   }
 });
 
-// Динамический callback выбора поста
 bot.action(/^pick_post:(-?\d+)_(\d+)$/, async (ctx) => {
   try {
-    if (String(ctx.callback.user.user_id) !== String(SUPER_ADMIN_ID_MAX)) {
-      return await ctx.reply("❌ Нет доступа");
-    }
-    // payload может быть в ctx.callback.payload или ctx.match — поддержим оба
+    const userId = ctx.callback.user.user_id;
+    if (!isAdmin(userId)) return await ctx.reply("❌ Нет доступа");
+
     let ownerId, postId;
     const fromMatch = ctx.match;
     if (Array.isArray(fromMatch) && fromMatch.length >= 3) {
@@ -478,9 +505,9 @@ bot.action(/^pick_post:(-?\d+)_(\d+)$/, async (ctx) => {
 
 bot.action("bot_status", async (ctx) => {
   try {
-    if (String(ctx.callback.user.user_id) !== String(SUPER_ADMIN_ID_MAX)) {
-      return await ctx.reply("❌ Нет доступа");
-    }
+    const userId = ctx.callback.user.user_id;
+    if (!isAdmin(userId)) return await ctx.reply("❌ Нет доступа");
+
     const status = lastPost
       ? `✅ lastPost: ${postKey(lastPost)}`
       : "❌ Нет постов";
@@ -505,8 +532,6 @@ async function startBotWithRecovery() {
     isBotHealthy = true;
     reconnectAttempts = 0;
 
-    // Запоминаем текущий последний пост как "обработанный", чтобы fallback
-    // не задублировал то, что уже есть (только если lastHandledPostKey пуст)
     if (!lastHandledPostKey) {
       try {
         const top = await fetchLastPosts(1);
@@ -524,10 +549,11 @@ async function startBotWithRecovery() {
 
     startFallbackPoller();
 
-    await bot.api.sendMessageToUser(
-      SUPER_ADMIN_ID_MAX,
-      "🤖 Бот запущен!\n/repost — lastPost\n/pick — выбор из 3 последних VK\n/status — статус",
-      { attachments: [mainMenuKeyboard] },
+    await replyToAllAdmins(
+      "🤖 Бот запущен!\n" +
+        "• 🔄 Попробовать еще раз — lastPost\n" +
+        "• 📥 Последние посты из VK — выбор из 3\n" +
+        "• 📊 Статус бота — состояние",
     );
     console.log("✅ Готово\n");
   } catch (error) {
