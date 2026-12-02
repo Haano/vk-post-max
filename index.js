@@ -410,7 +410,7 @@ async function showPostPicker(ctx) {
   });
   rows.push([Keyboard.button.callback("❌ Отмена", "cancel_pick")]);
 
-  await ctx.reply("📥 Выберите пост для публикации в MAX (последние 3):", {
+  await ctx.reply("📥 Выберите пост для публикации в MAX (последние 5):", {
     attachments: [Keyboard.inlineKeyboard(rows)],
   });
 }
