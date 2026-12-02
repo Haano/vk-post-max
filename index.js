@@ -20,7 +20,7 @@ function isAdmin(userId) {
   return ADMIN_IDS.includes(String(userId));
 }
 
-// ========== VK: ДВА ЭКЗЕМПЛЯРА ==========
+// ========== VK: ОСНОВНОЙ + СЕРВИСНЫЙ КЛЮЧ ДЛЯ ЧТЕНИЯ СТЕНЫ ==========
 const vk = new VK({
   token: process.env.VK_GROUP_TOKEN,
   pollingGroupId: VK_GROUP_ID,
@@ -93,13 +93,13 @@ function hasVideo(post) {
 function getBestPhoto(photo) {
   if (!photo?.sizes) return null;
   return photo.sizes.reduce((a, b) =>
-    b.width * b.height > a.width * a.height ? b : a,
+    (b.width || 0) * (b.height || 0) > (a.width || 0) * (a.height || 0) ? b : a,
   ).url;
 }
 
 function escapeMarkdown(text) {
   if (!text) return "";
-  return String(text).replace(/[*_`\[\]]/g, "\\$&");
+  return String(text).replace(/[*_`[\]]/g, "\\$&");
 }
 
 function previewText(text, max = 60) {
@@ -108,21 +108,29 @@ function previewText(text, max = 60) {
   return clean.length > max ? clean.slice(0, max - 1) + "…" : clean;
 }
 
+function postKey(post) {
+  return `${post.owner_id ?? `-${VK_GROUP_ID}`}_${post.id}`;
+}
+
+// КЛЮЧЕВОЙ ФИКС: vk-io (wall_post_new) кладёт фото в attach.payload,
+// сырой API (wall.get / wall.getById) — в attach.photo. Понимаем оба формата.
 function extractImagesFromPost(post) {
   const images = [];
-  if (post.attachments) {
-    for (const attach of post.attachments) {
-      if (attach.type === "photo" && attach.payload) {
-        const url = getBestPhoto(attach.payload);
-        if (url) images.push(url);
+  if (!post?.attachments) return images;
+
+  for (const attach of post.attachments) {
+    if (attach.type !== "photo") continue;
+
+    const photo = attach.payload || attach.photo;
+    if (photo?.sizes) {
+      const url = getBestPhoto(photo);
+      if (url) {
+        images.push(url);
+        console.log("🖼 Найдено фото");
       }
     }
   }
   return images;
-}
-
-function postKey(post) {
-  return `${post.owner_id ?? `-${VK_GROUP_ID}`}_${post.id}`;
 }
 
 // ========== ЧТЕНИЕ СТЕНЫ (СЕРВИСНЫЙ КЛЮЧ) ==========
@@ -154,6 +162,54 @@ async function fetchPostById(ownerId, postId) {
   return items[0] || null;
 }
 
+// ========== ЗАГРУЗКА ОДНОЙ КАРТИНКИ В MAX ==========
+async function uploadOneImage(url) {
+  // Способ 1 (как в рабочей версии): загрузка по URL
+  try {
+    const img = await withRetry(() => bot.api.uploadImage({ url }), 2, 1000);
+    return img.toJson();
+  } catch (e) {
+    console.log(
+      `⚠️ Загрузка по URL не удалась (${e.message}), пробую через файл...`,
+    );
+  }
+
+  // Способ 2 (фолбэк): скачиваем во временный файл и грузим оттуда
+  let tmpPath = null;
+  try {
+    const response = await withRetry(
+      async () => {
+        const res = await fetch(url);
+        if (!res.ok)
+          throw new Error(`HTTP ${res.status} при скачивании ${url}`);
+        return res;
+      },
+      2,
+      1000,
+    );
+    const buffer = Buffer.from(await response.arrayBuffer());
+
+    tmpPath = path.join(
+      os.tmpdir(),
+      `max_upload_${Date.now()}_${Math.random().toString(36).slice(2)}.jpg`,
+    );
+    await fs.promises.writeFile(tmpPath, buffer);
+
+    const img = await withRetry(
+      () => bot.api.uploadImage({ source: tmpPath }),
+      2,
+      1000,
+    );
+    return img.toJson();
+  } finally {
+    if (tmpPath) {
+      try {
+        await fs.promises.unlink(tmpPath);
+      } catch (e) {}
+    }
+  }
+}
+
 // ========== ОТПРАВКА В MAX ==========
 async function sendToMax(text, images = [], post = null) {
   try {
@@ -161,54 +217,20 @@ async function sendToMax(text, images = [], post = null) {
     const attachments = [];
     let failedImages = 0;
 
-    // Загружаем картинки через временный файл — обход бага SDK с FormData
     for (const url of images.slice(0, 10)) {
-      let tmpPath = null;
       try {
-        const img = await withRetry(
-          async () => {
-            // 1. Скачиваем картинку в буфер
-            const response = await fetch(url);
-            if (!response.ok) {
-              throw new Error(`HTTP ${response.status} при скачивании ${url}`);
-            }
-            const buffer = Buffer.from(await response.arrayBuffer());
-
-            // 2. Сохраняем во временный файл
-            tmpPath = path.join(
-              os.tmpdir(),
-              `max_upload_${Date.now()}_${Math.random().toString(36).slice(2)}.jpg`,
-            );
-            await fs.promises.writeFile(tmpPath, buffer);
-
-            // 3. Загружаем из файла (стабильная ветка SDK)
-            return await bot.api.uploadImage({ source: tmpPath });
-          },
-          2,
-          1000,
-        );
-
-        const json = img.toJson();
-        console.log(`📦 toJson():`, JSON.stringify(json));
+        const json = await uploadOneImage(url);
         attachments.push(json);
         console.log(`✅ Фото загружено`);
       } catch (e) {
         failedImages++;
         console.log(`⚠️ Не удалось загрузить фото: ${e.message}`);
-      } finally {
-        // 4. Удаляем временный файл
-        if (tmpPath) {
-          try {
-            await fs.promises.unlink(tmpPath);
-          } catch (e) {}
-        }
       }
     }
 
     const hasVideoContent = post && hasVideo(post);
     const someImagesFailed = failedImages > 0;
 
-    // Если есть видео или не все картинки загрузились — добавляем ссылку на пост
     if (post && (hasVideoContent || someImagesFailed)) {
       const postLink = getVKPostLink(post);
       const note = hasVideoContent
@@ -272,7 +294,7 @@ async function sendToMax(text, images = [], post = null) {
   }
 }
 
-// ========== УВЕДОМЛЕНИЕ АДМИНА (ВСЕМ) ==========
+// ========== УВЕДОМЛЕНИЕ АДМИНАМ (ВСЕМ) ==========
 async function notifyAdmin(message, showRetryButton = false, keyboard = null) {
   const options = {};
   if (keyboard) options.attachments = [keyboard];
@@ -315,6 +337,7 @@ async function publishPost(post, source = "auto") {
   const text = post.text || "";
   const images = extractImagesFromPost(post);
   const success = await sendToMax(text, images, post);
+
   if (success) {
     lastPost = post;
     lastPostError = null;
@@ -357,7 +380,7 @@ async function publishPostById(ownerId, postId) {
   return success;
 }
 
-// ========== ЭКРАН ВЫБОРА ==========
+// ========== ЭКРАН ВЫБОРА ПОСТА ==========
 async function showPostPicker(ctx) {
   let posts;
   try {
@@ -379,9 +402,10 @@ async function showPostPicker(ctx) {
 
   const rows = posts.map((p, idx) => {
     const date = p.date ? new Date(p.date * 1000).toLocaleString() : "—";
-    const label = `📄 #${idx + 1} · ${date} · ${escapeMarkdown(
-      previewText(p.text, 40),
-    )}`.slice(0, 60);
+    const label = `📄 #${idx + 1} · ${date} · ${previewText(p.text, 40)}`.slice(
+      0,
+      60,
+    );
     return [Keyboard.button.callback(label, `pick_post:${p.owner_id}_${p.id}`)];
   });
   rows.push([Keyboard.button.callback("❌ Отмена", "cancel_pick")]);
@@ -423,6 +447,7 @@ vk.updates.on("wall_post_new", async (ctx) => {
   try {
     const post = ctx.wall;
     console.log(`\n📥 wall_post_new: ${postKey(post)}`);
+
     const hasContent =
       (post.text && post.text.trim()) ||
       extractImagesFromPost(post).length > 0 ||
@@ -440,13 +465,15 @@ vk.updates.on("wall_post_new", async (ctx) => {
   }
 });
 
-// ========== ОБРАБОТЧИК СООБЩЕНИЙ (ОТВЕЧАЕТ КНОПКАМИ НА ЛЮБОЕ) ==========
+// ========== ОБРАБОТЧИК СООБЩЕНИЙ ОТ АДМИНОВ ==========
 bot.on("message_created", async (ctx) => {
   try {
     const messageText = ctx.message?.body?.text || "";
     const userId = ctx.message.sender.user_id;
 
     if (!isAdmin(userId)) return;
+
+    console.log(`📩 Сообщение от админа ${userId}: "${messageText}"`);
 
     if (messageText === "/repost" || messageText === "🔄 Попробовать еще раз") {
       await repostLastPost();
@@ -468,7 +495,7 @@ bot.on("message_created", async (ctx) => {
       return;
     }
 
-    // На любое другое сообщение админа — ответ с кнопками
+    // Любое другое сообщение — подсказка с кнопками
     await bot.api.sendMessageToUser(
       userId,
       "Выберите действие кнопкой ниже:\n" +
@@ -482,7 +509,7 @@ bot.on("message_created", async (ctx) => {
   }
 });
 
-// ========== CALLBACK-И ==========
+// ========== CALLBACK-КНОПКИ ==========
 bot.action("retry_last_post", async (ctx) => {
   try {
     const userId = ctx.callback.user.user_id;
@@ -570,6 +597,7 @@ async function startBotWithRecovery() {
     isBotHealthy = true;
     reconnectAttempts = 0;
 
+    // Не репостим старый пост при рестарте: запоминаем верхний пост стены
     if (!lastHandledPostKey) {
       try {
         const top = await fetchLastPosts(1);
@@ -604,10 +632,12 @@ async function startBotWithRecovery() {
 async function handleBotCrash(error) {
   console.error("💥 Бот упал:", error.message);
   isBotHealthy = false;
+
   if (fallbackTimer) {
     clearInterval(fallbackTimer);
     fallbackTimer = null;
   }
+
   try {
     await notifyAdmin(`⚠️ Бот упал: ${error.message}. Перезапуск...`);
   } catch (e) {}
@@ -633,25 +663,25 @@ async function handleBotCrash(error) {
     }, delay);
   } else {
     await notifyAdmin(
-      `❌ Бот остановлен. Лимит перезапусков (${MAX_RECONNECT_ATTEMPTS}).`,
+      `❌ Бот остановлен. Лимит перезапусков (${MAX_RECONNECT_ATTEMPTS}). Требуется ручной запуск.`,
       true,
     );
     process.exit(1);
   }
 }
 
-// ========== ПЕРЕХВАТ ОШИБОК POLLING ==========
+// ========== ПЕРЕХВАТ ОШИБОК MAX-ПОЛЛИНГА ==========
 const originalBotStart = bot.start;
 bot.start = async function () {
   try {
     await originalBotStart.call(this);
   } catch (error) {
-    console.error("❌ Ошибка polling:", error.message);
+    console.error("❌ Ошибка polling MAX:", error.message);
     await handleBotCrash(error);
   }
 };
 
-// ========== ЗАПУСК + СИГНАЛЫ ==========
+// ========== СТАРТ + СИГНАЛЫ ==========
 startBotWithRecovery();
 
 process.on("SIGINT", async () => {
