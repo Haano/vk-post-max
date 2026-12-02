@@ -384,7 +384,7 @@ async function publishPostById(ownerId, postId) {
 async function showPostPicker(ctx) {
   let posts;
   try {
-    posts = await fetchLastPosts(3);
+    posts = await fetchLastPosts(5);
   } catch (e) {
     console.error("❌ Не удалось получить посты из VK:", e.message);
     await ctx.reply(`❌ Не удалось получить посты из VK:\n${e.message}`, {
@@ -500,7 +500,7 @@ bot.on("message_created", async (ctx) => {
       userId,
       "Выберите действие кнопкой ниже:\n" +
         "• 🔄 Попробовать еще раз — переопубликовать lastPost\n" +
-        "• 📥 Последние посты из VK — выбрать из 3 последних\n" +
+        "• 📥 Последние посты из VK — выбрать из 5 последних\n" +
         "• 📊 Статус бота — состояние",
       { attachments: [mainMenuKeyboard] },
     );
