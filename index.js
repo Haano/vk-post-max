@@ -108,6 +108,13 @@ function previewText(text, max = 60) {
   return clean.length > max ? clean.slice(0, max - 1) + "…" : clean;
 }
 
+function formatDate(timestamp) {
+  if (!timestamp) return "—";
+  const d = new Date(timestamp * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${String(d.getFullYear()).slice(2)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 function postKey(post) {
   return `${post.owner_id ?? `-${VK_GROUP_ID}`}_${post.id}`;
 }
@@ -401,7 +408,7 @@ async function showPostPicker(ctx) {
   }
 
   const rows = posts.map((p, idx) => {
-    const date = p.date ? new Date(p.date * 1000).toLocaleString() : "—";
+    const date = formatDate(p.date);
     const label = `📄 #${idx + 1} · ${date} · ${previewText(p.text, 40)}`.slice(
       0,
       60,
@@ -485,7 +492,7 @@ bot.on("message_created", async (ctx) => {
     }
     if (messageText === "/status" || messageText === "📊 Статус бота") {
       const status = lastPost
-        ? `✅ lastPost: ${postKey(lastPost)} от ${new Date(lastPost.date * 1000).toLocaleString()}`
+        ? `✅ lastPost: ${postKey(lastPost)} от ${formatDate(lastPost.date)}`
         : "❌ Нет сохраненных постов";
       await bot.api.sendMessageToUser(
         userId,
