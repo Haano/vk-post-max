@@ -41,8 +41,60 @@ const MAX_RECONNECT_ATTEMPTS = 5;
 
 let lastHandledPostKey = null;
 let fallbackTimer = null;
+let watchdogTimer = null;
 const FALLBACK_INTERVAL_MS = 2 * 60 * 1000;
 const FALLBACK_COUNT = 5;
+const WATCHDOG_INTERVAL_MS = 5 * 60 * 1000;
+
+// NEW: набор уже обработанных постов — защита от дублей (long polling
+// иногда присылает одно и то же событие дважды)
+const processedKeys = new Set();
+const PROCESSED_LIMIT = 500;
+
+// NEW: сохранение состояния на диск — чтобы после рестарта бота
+// не потерять информацию о последнем обработанном посте и lastPost
+const STATE_FILE = path.join(__dirname, "bot_state.json");
+
+function saveState() {
+  try {
+    fs.writeFileSync(
+      STATE_FILE,
+      JSON.stringify({
+        lastHandledPostKey,
+        lastPost,
+      }),
+    );
+  } catch (e) {
+    console.error(`⚠️ Не удалось сохранить состояние: ${e.message}`);
+  }
+}
+
+function loadState() {
+  try {
+    if (!fs.existsSync(STATE_FILE)) return;
+    const data = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    if (data.lastHandledPostKey) lastHandledPostKey = data.lastHandledPostKey;
+    if (data.lastPost) lastPost = data.lastPost;
+    if (lastHandledPostKey) {
+      console.log(`ℹ️ Восстановлено состояние из файла: ${lastHandledPostKey}`);
+    }
+  } catch (e) {
+    console.error(`⚠️ Не удалось загрузить состояние: ${e.message}`);
+  }
+}
+
+function rememberPostKey(key) {
+  processedKeys.add(key);
+  if (processedKeys.size > PROCESSED_LIMIT) {
+    const it = processedKeys.values();
+    // удаляем самые старые ключи
+    for (let i = 0; i < PROCESSED_LIMIT / 2; i++) {
+      const next = it.next();
+      if (next.done) break;
+      processedKeys.delete(next.value);
+    }
+  }
+}
 
 // ========== КЛАВИАТУРЫ ==========
 const adminKeyboard = Keyboard.inlineKeyboard([
@@ -341,6 +393,17 @@ async function replyToAllAdmins(message, keyboard = mainMenuKeyboard) {
 // ========== ПУБЛИКАЦИЯ ПОСТА ==========
 async function publishPost(post, source = "auto") {
   if (!post) return false;
+
+  const key = postKey(post);
+
+  // NEW: защита от повторной публикации одного и того же поста
+  // (кроме явного репоста и ручного выбора админом)
+  const isManual = source === "repost" || source === "manual_pick";
+  if (!isManual && processedKeys.has(key)) {
+    console.log(`⏭ Пост ${key} уже был обработан, пропускаю`);
+    return true;
+  }
+
   const text = post.text || "";
   const images = extractImagesFromPost(post);
   const success = await sendToMax(text, images, post);
@@ -348,8 +411,10 @@ async function publishPost(post, source = "auto") {
   if (success) {
     lastPost = post;
     lastPostError = null;
-    lastHandledPostKey = postKey(post);
-    console.log(`✅ Пост опубликован (${source}): ${postKey(post)}`);
+    lastHandledPostKey = key;
+    rememberPostKey(key);
+    saveState(); // NEW: состояние переживает рестарт
+    console.log(`✅ Пост опубликован (${source}): ${key}`);
   } else {
     lastPostError = `Ошибка при отправке поста (${source})`;
   }
@@ -423,6 +488,8 @@ async function showPostPicker(ctx) {
 }
 
 // ========== FALLBACK-ПОЛЛЕР ==========
+// NEW: теперь обрабатывает ВСЕ пропущенные посты (раньше — только один),
+// идя от самых свежих к более старым, пока не встретит уже обработанный.
 async function fallbackCheck() {
   try {
     const posts = await fetchLastPosts(FALLBACK_COUNT);
@@ -430,11 +497,29 @@ async function fallbackCheck() {
 
     for (const p of posts) {
       const key = postKey(p);
+
+      if (processedKeys.has(key)) continue;
+
+      // дошли до уже обработанного поста — новее него всё обработали
       if (key === lastHandledPostKey) break;
+
       console.log(`🛟 Fallback обнаружил пост ${key}, публикую...`);
-      await notifyAdmin(`🛟 Fallback: обнаружен пропущенный пост ${key}`);
+      await notifyAdmin(`🛟 Fallback: обнаружен пост ${key}`);
+
+      const hasContent =
+        (p.text && p.text.trim()) ||
+        extractImagesFromPost(p).length > 0 ||
+        hasVideo(p);
+
+      if (!hasContent) {
+        console.log(`⏭ Fallback: пропущен пустой пост`);
+        lastHandledPostKey = key;
+        rememberPostKey(key);
+        saveState();
+        continue;
+      }
+
       await publishPost(p, "fallback");
-      break;
     }
   } catch (e) {
     console.error("❌ Ошибка в fallback-поллере:", e.message);
@@ -449,11 +534,43 @@ function startFallbackPoller() {
   );
 }
 
+// ========== WATCHDOG ДЛЯ VK-ПОЛЛИНГА ==========
+// NEW: если long polling VK умер и не поднялся сам — перезапускаем его.
+// Посты могут приходить редко, поэтому проверяем именно флаг запущенности,
+// а не «давность последних событий».
+async function startWatchdog() {
+  if (watchdogTimer) clearInterval(watchdogTimer);
+  watchdogTimer = setInterval(async () => {
+    try {
+      if (!vk.updates.isStarted) {
+        console.log("⚠️ Watchdog: VK polling не запущен, перезапускаю...");
+        await withRetry(() => vk.updates.startPolling(), 2, 2000);
+        console.log("✅ Watchdog: VK polling восстановлен");
+        await notifyAdmin("♻️ VK polling был перезапущен watchdog'ом");
+      }
+    } catch (e) {
+      console.error("❌ Watchdog не смог перезапустить polling:", e.message);
+    }
+  }, WATCHDOG_INTERVAL_MS);
+  console.log(
+    `🐕 Watchdog запущен (каждые ${WATCHDOG_INTERVAL_MS / 60000} мин)`,
+  );
+}
+
+// NEW: перехват ошибок VK polling — vk-io сам делает реконнекты,
+// но иногда polling умирает окончательно; логируем и даём команде
+// восстановления среагировать
+vk.updates.on("polling_error", (error) => {
+  console.error("❌ VK polling_error:", error.message);
+});
+
 // ========== ОБРАБОТЧИК НОВЫХ ПОСТОВ VK ==========
 vk.updates.on("wall_post_new", async (ctx) => {
   try {
     const post = ctx.wall;
     console.log(`\n📥 wall_post_new: ${postKey(post)}`);
+
+    const key = postKey(post);
 
     const hasContent =
       (post.text && post.text.trim()) ||
@@ -462,7 +579,9 @@ vk.updates.on("wall_post_new", async (ctx) => {
 
     if (!hasContent) {
       console.log(`⏭ Пропущен пустой пост`);
-      lastHandledPostKey = postKey(post);
+      lastHandledPostKey = key;
+      rememberPostKey(key);
+      saveState();
       return;
     }
     await publishPost(post, "wall_post_new");
@@ -596,6 +715,9 @@ bot.action("bot_status", async (ctx) => {
 async function startBotWithRecovery() {
   try {
     console.log("🚀 Запуск...");
+
+    loadState(); // NEW: восстанавливаем последнее обработанное состояние
+
     await vk.updates.startPolling();
     console.log("✅ VK polling запущен");
     await bot.start();
@@ -604,13 +726,16 @@ async function startBotWithRecovery() {
     isBotHealthy = true;
     reconnectAttempts = 0;
 
-    // Не репостим старый пост при рестарте: запоминаем верхний пост стены
+    // Если состояние не восстановилось из файла — берём верхний пост стены,
+    // чтобы не репостить старый пост при первом запуске
     if (!lastHandledPostKey) {
       try {
         const top = await fetchLastPosts(1);
         if (top[0]) {
           lastHandledPostKey = postKey(top[0]);
+          rememberPostKey(lastHandledPostKey);
           lastPost = top[0];
+          saveState();
           console.log(`ℹ️ Стартовый lastHandledPostKey: ${lastHandledPostKey}`);
         }
       } catch (e) {
@@ -621,11 +746,12 @@ async function startBotWithRecovery() {
     }
 
     startFallbackPoller();
+    startWatchdog(); // NEW
 
     await replyToAllAdmins(
       "🤖 Бот запущен!\n" +
         "• 🔄 Попробовать еще раз — lastPost\n" +
-        "• 📥 Последние посты из VK — выбор из 3\n" +
+        "• 📥 Последние посты из VK — выбор из 5\n" +
         "• 📊 Статус бота — состояние",
     );
     console.log("✅ Готово\n");
@@ -643,6 +769,10 @@ async function handleBotCrash(error) {
   if (fallbackTimer) {
     clearInterval(fallbackTimer);
     fallbackTimer = null;
+  }
+  if (watchdogTimer) {
+    clearInterval(watchdogTimer);
+    watchdogTimer = null;
   }
 
   try {
@@ -694,6 +824,7 @@ startBotWithRecovery();
 process.on("SIGINT", async () => {
   console.log("\n👋 Остановка...");
   if (fallbackTimer) clearInterval(fallbackTimer);
+  if (watchdogTimer) clearInterval(watchdogTimer);
   try {
     await bot.stop();
     await vk.updates.stopPolling();
